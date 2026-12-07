@@ -17,18 +17,21 @@ from glpi_mcp.glpi_client import GlpiClient
 from glpi_mcp.models import GlpiConfig
 from glpi_mcp.rsql import combine
 from glpi_mcp.tools.common import CREATE_ANNOTATIONS
+from glpi_mcp.tools.common import DELETE_ANNOTATIONS
 from glpi_mcp.tools.common import READ_ANNOTATIONS
 from glpi_mcp.tools.common import READ_ONLY_TAG
 from glpi_mcp.tools.common import UPDATE_ANNOTATIONS
 from glpi_mcp.tools.common import FieldsArg
 from glpi_mcp.tools.common import FilterArg
 from glpi_mcp.tools.common import FiltersArg
+from glpi_mcp.tools.common import ForceArg
 from glpi_mcp.tools.common import ItemIdArg
 from glpi_mcp.tools.common import LimitArg
 from glpi_mcp.tools.common import SortArg
 from glpi_mcp.tools.common import StartArg
 from glpi_mcp.tools.common import any_of
 from glpi_mcp.tools.common import created
+from glpi_mcp.tools.common import delete
 from glpi_mcp.tools.common import dry_run_result
 from glpi_mcp.tools.common import page
 from glpi_mcp.tools.common import plain_text
@@ -194,6 +197,21 @@ def register_knowledgebase_tools(
             return await write(config, transport, "PATCH", endpoint, changes, "update")
         except Exception as e:
             await fail(ctx, f"Error updating KB article {article_id}", e)
+
+    @mcp.tool(
+        tags={"glpi", "knowledgebase", "write"},
+        annotations=DELETE_ANNOTATIONS,
+    )
+    async def glpi_delete_kb_article(
+        ctx: Context,
+        article_id: ItemIdArg,
+        force: ForceArg = False,
+    ) -> dict:
+        """Delete a knowledge base article: to the trash, or purged with force."""
+        try:
+            return await delete(config, transport, f"{ARTICLES}/{article_id}", force)
+        except Exception as e:
+            await fail(ctx, f"Error deleting KB article {article_id}", e)
 
     @mcp.tool(
         tags={"glpi", "knowledgebase", READ_ONLY_TAG},
