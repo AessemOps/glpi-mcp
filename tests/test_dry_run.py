@@ -100,6 +100,12 @@ WRITE_CALLS = [
         "PATCH",
         "Knowledgebase/Article/5",
     ),
+    (
+        "glpi_delete_kb_article",
+        {"article_id": 5},
+        "DELETE",
+        "Knowledgebase/Article/5",
+    ),
 ]
 
 
