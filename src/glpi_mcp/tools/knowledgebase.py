@@ -24,7 +24,6 @@ from glpi_mcp.tools.common import UPDATE_ANNOTATIONS
 from glpi_mcp.tools.common import FieldsArg
 from glpi_mcp.tools.common import FilterArg
 from glpi_mcp.tools.common import FiltersArg
-from glpi_mcp.tools.common import ForceArg
 from glpi_mcp.tools.common import ItemIdArg
 from glpi_mcp.tools.common import LimitArg
 from glpi_mcp.tools.common import SortArg
@@ -205,11 +204,18 @@ def register_knowledgebase_tools(
     async def glpi_delete_kb_article(
         ctx: Context,
         article_id: ItemIdArg,
-        force: ForceArg = False,
     ) -> dict:
-        """Delete a knowledge base article: to the trash, or purged with force."""
+        """Delete a knowledge base article permanently.
+
+        GLPI keeps no trash for articles: this also removes its revisions,
+        comments and translations, and none of it can be recovered. To hide
+        an article reversibly instead, set ``date_end`` with
+        glpi_update_kb_article.
+        """
         try:
-            return await delete(config, transport, f"{ARTICLES}/{article_id}", force)
+            # KB articles have no trash, so GLPI always purges regardless of
+            # the "force" flag; pass it anyway so the response reports it.
+            return await delete(config, transport, f"{ARTICLES}/{article_id}", True)
         except Exception as e:
             await fail(ctx, f"Error deleting KB article {article_id}", e)
 

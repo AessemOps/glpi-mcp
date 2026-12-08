@@ -478,25 +478,17 @@ async def test_kb_create_files_under_parents_on_3_0(config):
     )
 
 
-async def test_delete_kb_article_moves_to_trash_by_default(config, client_for, glpi):
+async def test_delete_kb_article_always_purges(config, client_for, glpi):
+    # GLPI has no trash for KB articles, so deletion is always a purge.
     glpi.delete("Knowledgebase/Article/4", status=200)
     async with client_for(config) as client:
         result = await client.call_tool("glpi_delete_kb_article", {"article_id": 4})
-    assert glpi.sent("DELETE", "Knowledgebase/Article/4")[0].param("force") is None
+    assert glpi.sent("DELETE", "Knowledgebase/Article/4")[0].param("force") == "true"
     assert result.data == {
         "deleted": True,
-        "purged": False,
+        "purged": True,
         "endpoint": "Knowledgebase/Article/4",
     }
-
-
-async def test_delete_kb_article_force_purges(config, client_for, glpi):
-    glpi.delete("Knowledgebase/Article/4", status=200)
-    async with client_for(config) as client:
-        await client.call_tool(
-            "glpi_delete_kb_article", {"article_id": 4, "force": True}
-        )
-    assert glpi.sent("DELETE", "Knowledgebase/Article/4")[0].param("force") == "true"
 
 
 async def test_download_text_and_binary(config, client_for, glpi):
