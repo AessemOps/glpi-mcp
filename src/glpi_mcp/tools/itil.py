@@ -107,6 +107,50 @@ def _set(payload: dict[str, Any], key: str, value: Any) -> None:
         payload[key] = value
 
 
+def _scope_filter(
+    itil_type: str,
+    *,
+    text: str | None,
+    status: list[int] | None,
+    exclude_status: list[int] | None,
+    ticket_type: int | None,
+    priority: list[int] | None,
+    category_id: int | None,
+    entity_id: int | None,
+    opened_after: str | None,
+    opened_before: str | None,
+    filters: dict[str, Any] | None,
+    filter: str | None,
+) -> str | None:
+    """Build the RSQL filter glpi_search_itil and glpi_itil_stats share."""
+    clauses: dict[str, Any] = {}
+    if status:
+        clauses["status.id__in"] = status
+    if exclude_status:
+        clauses["status.id__out"] = exclude_status
+    if ticket_type is not None:
+        if itil_type != "Ticket":
+            raise ValueError("'ticket_type' applies to tickets only.")
+        clauses["type"] = ticket_type
+    if priority:
+        clauses["priority__in"] = priority
+    if category_id is not None:
+        clauses["category.id"] = category_id
+    if entity_id is not None:
+        clauses["entity.id"] = entity_id
+    if opened_after:
+        clauses["date__ge"] = opened_after
+    if opened_before:
+        clauses["date__le"] = opened_before
+    return combine(
+        [
+            query_filter(clauses, None),
+            any_of(("name", "content"), text),
+            query_filter(filters, filter),
+        ]
+    )
+
+
 def register_itil_tools(
     mcp, config: GlpiConfig, transport: httpx2.AsyncBaseTransport | None = None
 ):
@@ -189,31 +233,19 @@ def register_itil_tools(
         on - GLPI computes it per item; read it with glpi_list_itil_team.
         """
         try:
-            clauses: dict[str, Any] = {}
-            if status:
-                clauses["status.id__in"] = status
-            if exclude_status:
-                clauses["status.id__out"] = exclude_status
-            if ticket_type is not None:
-                if itil_type != "Ticket":
-                    raise ValueError("'ticket_type' applies to tickets only.")
-                clauses["type"] = ticket_type
-            if priority:
-                clauses["priority__in"] = priority
-            if category_id is not None:
-                clauses["category.id"] = category_id
-            if entity_id is not None:
-                clauses["entity.id"] = entity_id
-            if opened_after:
-                clauses["date__ge"] = opened_after
-            if opened_before:
-                clauses["date__le"] = opened_before
-            rsql = combine(
-                [
-                    query_filter(clauses, None),
-                    any_of(("name", "content"), text),
-                    query_filter(filters, filter),
-                ]
+            rsql = _scope_filter(
+                itil_type,
+                text=text,
+                status=status,
+                exclude_status=exclude_status,
+                ticket_type=ticket_type,
+                priority=priority,
+                category_id=category_id,
+                entity_id=entity_id,
+                opened_after=opened_after,
+                opened_before=opened_before,
+                filters=filters,
+                filter=filter,
             )
             return await search(
                 config,
