@@ -4,6 +4,9 @@ Shared argument types, annotations and response helpers for GLPI tools.
 
 import html
 import re
+from collections import Counter
+from collections.abc import Awaitable
+from collections.abc import Callable
 from collections.abc import Iterable
 from html.parser import HTMLParser
 from typing import Annotated
@@ -12,11 +15,14 @@ from typing import Any
 import httpx2
 from pydantic import Field
 
+from glpi_mcp.glpi_client import AmbiguousWriteError
+from glpi_mcp.glpi_client import GlpiAPIError
 from glpi_mcp.glpi_client import GlpiClient
 from glpi_mcp.glpi_client import Page
 from glpi_mcp.models import GlpiConfig
 from glpi_mcp.rsql import build_filter
 from glpi_mcp.rsql import combine
+from glpi_mcp.tools.errors import describe
 
 READ_ONLY_TAG = "read-only"
 
@@ -179,6 +185,114 @@ async def delete(
     async with GlpiClient(config, transport=transport) as glpi:
         await glpi.delete(endpoint, params=params)
     return {"deleted": True, "purged": force, "endpoint": endpoint}
+
+
+async def bulk(
+    config: GlpiConfig,
+    transport: httpx2.AsyncBaseTransport | None,
+    item_ids: list[int],
+    action: str,
+    call: Callable[[GlpiClient, int], Awaitable[Any]],
+    preview: Callable[[int], dict[str, Any]],
+) -> dict:
+    """Run ``call`` for each of ``item_ids`` against one GLPI session.
+
+    Honors DRY_RUN_MODE: ``preview(item_id)`` describes the request that would
+    be sent for one item, with no connection made. Otherwise every item is
+    tried independently, one after the other: a failure is recorded and does
+    not stop the rest. The exception is a GLPI-wide error (timeout, rate limit,
+    server error, rejected token): it would hit every remaining item too, so
+    the batch stops and the remaining items are marked ``skipped``.
+
+    Args:
+        config: Server configuration.
+        transport: Optional HTTP transport (tests).
+        item_ids: IDs to act on, already bounded by the tool's own constraints.
+        action: Short label for the envelope, e.g. ``"bulk_update_ticket"``.
+        call: Awaited once per item with the shared client and the item ID; its
+            return value (when a dict) is merged into that item's ``ok`` entry.
+        preview: Builds the simulated request for one item (dry-run only).
+
+    Returns:
+        dict: ``action``, ``results`` (one entry per item with ``item_id`` and
+            ``status``: ok, error or skipped) and ``summary``
+            (requested/succeeded/failed/skipped), plus ``aborted`` and
+            ``message`` when the batch stopped early, or ``dry_run`` and
+            ``message`` in dry-run mode.
+    """
+    if config.dry_run_mode:
+        previews = [{"item_id": i, **preview(i)} for i in item_ids]
+        return _bulk_envelope(action, previews, dry_run=True)
+
+    results: list[dict[str, Any]] = []
+    async with GlpiClient(config, transport=transport) as glpi:
+        for index, item_id in enumerate(item_ids):
+            try:
+                value = await call(glpi, item_id)
+            except Exception as e:
+                results.append(
+                    {"item_id": item_id, "status": "error", "error": describe(e)}
+                )
+                if _is_fatal(e):
+                    results.extend(
+                        {"item_id": i, "status": "skipped"}
+                        for i in item_ids[index + 1 :]
+                    )
+                    break
+                continue
+            entry: dict[str, Any] = {"item_id": item_id, "status": "ok"}
+            if isinstance(value, dict):
+                entry.update(value)
+            results.append(entry)
+    return _bulk_envelope(action, results, dry_run=False)
+
+
+def _is_fatal(e: Exception) -> bool:
+    """Whether ``e`` would hit every remaining item of a batch, not just one.
+
+    Timeouts and transport errors (GLPI unreachable or too slow), 429, 5xx, and
+    a refused token (401 - which the client only reports after renewing the
+    token once - or the 400 "Invalid OAuth token") or any failure of the token
+    endpoint are systemic. Other 4xx answers (400, 403, 404, 409...) belong to
+    one item and are not.
+    """
+    if isinstance(e, TimeoutError | AmbiguousWriteError | httpx2.TransportError):
+        return True
+    if isinstance(e, GlpiAPIError):
+        return (
+            e.status == 429 or e.status >= 500 or e.token_rejected or e.path == "token"
+        )
+    return False
+
+
+def _bulk_envelope(
+    action: str, results: list[dict[str, Any]], *, dry_run: bool
+) -> dict:
+    """Wrap per-item results with a summary; dry-run entries have no status."""
+    envelope: dict[str, Any] = {"action": action, "results": results}
+    if dry_run:
+        envelope["summary"] = {"requested": len(results)}
+        envelope["dry_run"] = True
+        envelope["message"] = (
+            "DRY_RUN_MODE is enabled - nothing was changed in GLPI. These are "
+            "the requests that would have been sent."
+        )
+        return envelope
+    counts = Counter(r.get("status") for r in results)
+    envelope["summary"] = {
+        "requested": len(results),
+        "succeeded": counts["ok"],
+        "failed": counts["error"],
+        "skipped": counts["skipped"],
+    }
+    if counts["skipped"]:
+        envelope["aborted"] = True
+        envelope["message"] = (
+            "The batch stopped after a GLPI-wide error (timeout, rate limit, "
+            "server error or rejected token). Items marked 'skipped' were not "
+            "attempted."
+        )
+    return envelope
 
 
 def pick(obj: Any, keys: Iterable[str]) -> Any:

@@ -47,6 +47,9 @@ WRITE_TOOLS = {
     "glpi_create_itil",
     "glpi_update_itil",
     "glpi_delete_itil",
+    "glpi_bulk_update_itil",
+    "glpi_bulk_add_itil_followup",
+    "glpi_bulk_delete_itil",
     "glpi_add_itil_followup",
     "glpi_add_itil_task",
     "glpi_add_itil_solution",
@@ -322,6 +325,187 @@ async def test_delete_itil_force_purges(config, client_for, glpi):
     async with client_for(config) as client:
         await client.call_tool("glpi_delete_itil", {"item_id": 5, "force": True})
     assert glpi.sent("DELETE", "Assistance/Ticket/5")[0].param("force") == "true"
+
+
+async def test_bulk_update_itil_partial_failure(config, client_for, glpi):
+    glpi.patch("Assistance/Ticket/1", payload={"id": 1, "name": "big item"})
+    glpi.patch(
+        "Assistance/Ticket/2",
+        status=404,
+        payload={"status": "ERROR_ITEM_NOT_FOUND", "title": "Not found"},
+    )
+    glpi.patch("Assistance/Ticket/3", payload={"id": 3})
+    async with client_for(config) as client:
+        result = await client.call_tool(
+            "glpi_bulk_update_itil", {"item_ids": [1, 2, 3], "changes": {"status": 6}}
+        )
+    data = result.data
+    assert data["action"] == "bulk_update_ticket"
+    assert data["summary"] == {
+        "requested": 3,
+        "succeeded": 2,
+        "failed": 1,
+        "skipped": 0,
+    }
+    assert "aborted" not in data
+    assert [(r["item_id"], r["status"]) for r in data["results"]] == [
+        (1, "ok"),
+        (2, "error"),
+        (3, "ok"),
+    ]
+    assert "HTTP 404" in data["results"][1]["error"]
+    # One session for the whole batch, and the failed item did not stop item 3.
+    assert len(glpi.sent("POST", "/api.php/token")) == 1
+    assert [r.path for r in glpi.sent("PATCH")] == [
+        f"/api.php/v2.3/Assistance/Ticket/{i}" for i in (1, 2, 3)
+    ]
+    assert all(r.body == {"status": 6} for r in glpi.sent("PATCH"))
+
+
+async def test_bulk_update_itil_needs_a_change(config, client_for, glpi):
+    async with client_for(config) as client:
+        with pytest.raises(
+            ToolError, match=r"^Error bulk-updating tickets: .*at least one property"
+        ):
+            await client.call_tool(
+                "glpi_bulk_update_itil", {"item_ids": [1], "changes": {}}
+            )
+    assert glpi.api_requests() == []
+
+
+@pytest.mark.parametrize("tool", ["glpi_bulk_update_itil", "glpi_bulk_delete_itil"])
+@pytest.mark.parametrize("item_ids", [[], list(range(1, 52)), [0], [1, -3]])
+async def test_bulk_rejects_bad_item_ids_before_any_request(
+    config, client_for, glpi, tool, item_ids
+):
+    args = {"item_ids": item_ids}
+    if tool == "glpi_bulk_update_itil":
+        args["changes"] = {"status": 2}
+    async with client_for(config) as client:
+        with pytest.raises(ToolError):
+            await client.call_tool(tool, args)
+    assert glpi.requests == []
+
+
+async def test_bulk_accepts_the_maximum_number_of_items(config, client_for, glpi):
+    ids = list(range(1, 51))
+    for i in ids:
+        glpi.delete(f"Assistance/Ticket/{i}")
+    async with client_for(config) as client:
+        result = await client.call_tool("glpi_bulk_delete_itil", {"item_ids": ids})
+    assert result.data["summary"] == {
+        "requested": 50,
+        "succeeded": 50,
+        "failed": 0,
+        "skipped": 0,
+    }
+
+
+async def test_bulk_followup_posts_to_each_item(config, client_for, glpi):
+    glpi.post("Assistance/Change/4/Timeline/Followup", payload={"id": 10})
+    glpi.post("Assistance/Change/5/Timeline/Followup", payload={"id": 11})
+    async with client_for(config) as client:
+        result = await client.call_tool(
+            "glpi_bulk_add_itil_followup",
+            {
+                "item_ids": [4, 5],
+                "content": "Duplicate of #1",
+                "itil_type": "Change",
+                "is_private": True,
+            },
+        )
+    data = result.data
+    assert data["action"] == "bulk_add_followup_change"
+    assert data["summary"] == {
+        "requested": 2,
+        "succeeded": 2,
+        "failed": 0,
+        "skipped": 0,
+    }
+    assert [r["id"] for r in data["results"]] == [10, 11]
+    expected = {"content": "Duplicate of #1", "is_private": True}
+    assert [r.body for r in glpi.sent("POST") if "Followup" in r.path] == [
+        expected,
+        expected,
+    ]
+
+
+async def test_bulk_delete_itil_force_purges_each_item(config, client_for, glpi):
+    glpi.delete("Assistance/Ticket/5")
+    glpi.delete("Assistance/Ticket/6")
+    async with client_for(config) as client:
+        result = await client.call_tool(
+            "glpi_bulk_delete_itil", {"item_ids": [5, 6], "force": True}
+        )
+    assert [r["purged"] for r in result.data["results"]] == [True, True]
+    assert [r.param("force") for r in glpi.sent("DELETE")] == ["true", "true"]
+
+
+async def test_bulk_delete_itil_without_force_trashes(config, client_for, glpi):
+    glpi.delete("Assistance/Ticket/5")
+    async with client_for(config) as client:
+        result = await client.call_tool("glpi_bulk_delete_itil", {"item_ids": [5]})
+    assert result.data["results"][0] == {
+        "item_id": 5,
+        "status": "ok",
+        "deleted": True,
+        "purged": False,
+    }
+    assert glpi.sent("DELETE")[0].param("force") is None
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("glpi_bulk_update_itil", {"changes": {"status": 2}}),
+        ("glpi_bulk_add_itil_followup", {"content": "c"}),
+        ("glpi_bulk_delete_itil", {}),
+    ],
+)
+async def test_bulk_errors_are_reported_per_item(config, client_for, tool, args):
+    # Every request is answered with HTTP 418: each item fails, the call does not.
+    async with client_for(config) as client:
+        result = await client.call_tool(tool, {"item_ids": [3, 4], **args})
+    data = result.data
+    assert data["summary"] == {
+        "requested": 2,
+        "succeeded": 0,
+        "failed": 2,
+        "skipped": 0,
+    }
+    assert "aborted" not in data
+    assert [r["item_id"] for r in data["results"]] == [3, 4]
+    assert all(r["status"] == "error" for r in data["results"])
+    assert all("HTTP 418 from GLPI" in r["error"] for r in data["results"])
+
+
+@pytest.mark.parametrize("status", [503, 429])
+async def test_bulk_stops_and_skips_the_rest_on_a_glpi_wide_error(
+    config, client_for, glpi, status
+):
+    glpi.patch("Assistance/Ticket/1", payload={"id": 1})
+    glpi.patch("Assistance/Ticket/2", status=status, payload={"status": "ERROR"})
+    glpi.patch("Assistance/Ticket/3", payload={"id": 3})
+    async with client_for(config) as client:
+        result = await client.call_tool(
+            "glpi_bulk_update_itil", {"item_ids": [1, 2, 3], "changes": {"status": 6}}
+        )
+    data = result.data
+    assert [(r["item_id"], r["status"]) for r in data["results"]] == [
+        (1, "ok"),
+        (2, "error"),
+        (3, "skipped"),
+    ]
+    assert f"HTTP {status}" in data["results"][1]["error"]
+    assert data["summary"] == {
+        "requested": 3,
+        "succeeded": 1,
+        "failed": 1,
+        "skipped": 1,
+    }
+    assert data["aborted"] is True
+    assert "skipped" in data["message"]
+    assert not any(r.path.endswith("/Ticket/3") for r in glpi.requests)
 
 
 async def test_api_error_is_a_tool_error_with_hint(config, client_for, glpi):
@@ -815,9 +999,18 @@ async def test_glpi_error_becomes_a_tool_error(
     )
 
 
+# Bulk tools fail per item instead of raising, so ERROR_CALLS' "the call raises"
+# shape does not fit; the bulk tests below cover their error paths.
+BULK_TOOLS = {
+    "glpi_bulk_update_itil",
+    "glpi_bulk_add_itil_followup",
+    "glpi_bulk_delete_itil",
+}
+
+
 def test_every_tool_has_an_error_case():
     # glpi_server_info only reads the version list; see the next test.
-    assert {c[0] for c in ERROR_CALLS} | {"glpi_server_info"} == (
+    assert {c[0] for c in ERROR_CALLS} | {"glpi_server_info"} | BULK_TOOLS == (
         READ_TOOLS | WRITE_TOOLS
     )
 

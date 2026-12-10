@@ -33,6 +33,9 @@ from glpi_mcp.tools.common import query_filter
 from glpi_mcp.tools.common import search
 from glpi_mcp.tools.errors import fail
 
+# Hard cap on items per bulk call: each one is a separate GLPI request.
+MAX_BULK_ITEMS = 50
+
 # Properties returned by glpi_search_itil unless the caller asks for others;
 # full items carry the HTML description and cost many more tokens.
 SUMMARY_FIELDS = [
@@ -61,6 +64,23 @@ ContentArg = Annotated[
 IsPrivateArg = Annotated[
     bool,
     Field(default=False, description="Visible to technicians only, not requesters."),
+]
+ItemIdsArg = Annotated[
+    list[Annotated[int, Field(ge=1)]],
+    Field(
+        min_length=1,
+        max_length=MAX_BULK_ITEMS,
+        description=f"Ticket, change or problem IDs (1-{MAX_BULK_ITEMS}), e.g. "
+        "gathered with glpi_search_itil. All must be of the same 'itil_type'. "
+        "Each ID is processed independently - one failure does not stop the rest.",
+    ),
+]
+BulkPayloadArg = Annotated[
+    dict[str, Any],
+    Field(
+        description="Properties to change on every item, e.g. {'status': 6, "
+        "'priority': 2}. See glpi_describe_schema.",
+    ),
 ]
 OptionalIdArg = Annotated[int | None, Field(default=None, ge=0)]
 RawHtmlArg = Annotated[
@@ -401,6 +421,138 @@ def register_itil_tools(
             return await write("POST", endpoint, payload, "add followup")
         except Exception as e:
             await fail(ctx, f"Error adding a followup to {itil_type} {item_id}", e)
+
+    @mcp.tool(
+        tags={"glpi", "itil", "tickets", "write"},
+        annotations=UPDATE_ANNOTATIONS,
+    )
+    async def glpi_bulk_update_itil(
+        ctx: Context,
+        item_ids: ItemIdsArg,
+        changes: BulkPayloadArg,
+        itil_type: ItilTypeArg = "Ticket",
+    ) -> dict:
+        """Update the same properties on several tickets, changes or problems.
+
+        Applies 'changes' (as glpi_update_itil) to every ID in 'item_ids' (up to
+        50, all of one 'itil_type'), one after the other and independently: an
+        item failing does not stop the rest. Check the 'summary' and the
+        per-item 'status' in the result. A GLPI-wide error (timeout, rate
+        limit, server error, rejected token) stops the batch: the remaining
+        items are marked 'skipped' and were not attempted.
+        """
+        try:
+            if not changes:
+                raise ValueError("Give at least one property to change.")
+
+            async def call(glpi: GlpiClient, item_id: int) -> Any:
+                await glpi.patch(base(itil_type, item_id), json=changes)
+
+            def preview(item_id: int) -> dict[str, Any]:
+                return {
+                    "method": "PATCH",
+                    "endpoint": base(itil_type, item_id),
+                    "payload": changes,
+                }
+
+            return await common.bulk(
+                config,
+                transport,
+                item_ids,
+                f"bulk_update_{itil_type.lower()}",
+                call,
+                preview,
+            )
+        except Exception as e:
+            await fail(ctx, f"Error bulk-updating {itil_type.lower()}s", e)
+
+    @mcp.tool(
+        tags={"glpi", "itil", "tickets", "write"},
+        annotations=CREATE_ANNOTATIONS,
+    )
+    async def glpi_bulk_add_itil_followup(
+        ctx: Context,
+        item_ids: ItemIdsArg,
+        content: ContentArg,
+        itil_type: ItilTypeArg = "Ticket",
+        is_private: IsPrivateArg = False,
+    ) -> dict:
+        """Post the same followup to several tickets, changes or problems.
+
+        Useful to close out duplicates with a pointer to the master item, or to
+        broadcast one update to every affected item. Up to 50 IDs, all of one
+        'itil_type'; each is processed independently - check the 'summary' and
+        the per-item 'status'. A GLPI-wide error (timeout, rate limit, server
+        error, rejected token) stops the batch: the remaining items are marked
+        'skipped' and were not attempted.
+        """
+        try:
+            payload = {"content": content, "is_private": is_private}
+
+            async def call(glpi: GlpiClient, item_id: int) -> Any:
+                endpoint = base(itil_type, item_id, "Timeline", "Followup")
+                return await glpi.post(endpoint, json=payload)
+
+            def preview(item_id: int) -> dict[str, Any]:
+                return {
+                    "method": "POST",
+                    "endpoint": base(itil_type, item_id, "Timeline", "Followup"),
+                    "payload": payload,
+                }
+
+            return await common.bulk(
+                config,
+                transport,
+                item_ids,
+                f"bulk_add_followup_{itil_type.lower()}",
+                call,
+                preview,
+            )
+        except Exception as e:
+            await fail(ctx, f"Error adding a bulk followup to {itil_type.lower()}s", e)
+
+    @mcp.tool(
+        tags={"glpi", "itil", "tickets", "write"},
+        annotations=DELETE_ANNOTATIONS,
+    )
+    async def glpi_bulk_delete_itil(
+        ctx: Context,
+        item_ids: ItemIdsArg,
+        itil_type: ItilTypeArg = "Ticket",
+        force: ForceArg = False,
+    ) -> dict:
+        """Delete several tickets, changes or problems: to the trash, or purged.
+
+        Each of up to 50 IDs (all of one 'itil_type') is deleted as by
+        glpi_delete_itil (force=true purges instead of trashing), independently;
+        check the 'summary' and the per-item 'status'. A GLPI-wide error
+        (timeout, rate limit, server error, rejected token) stops the batch: the
+        remaining items are marked 'skipped' and were not attempted.
+        """
+        try:
+            params = {"force": "true"} if force else None
+
+            async def call(glpi: GlpiClient, item_id: int) -> Any:
+                await glpi.delete(base(itil_type, item_id), params=params)
+                return {"deleted": True, "purged": force}
+
+            def preview(item_id: int) -> dict[str, Any]:
+                return {
+                    "method": "DELETE",
+                    "endpoint": base(itil_type, item_id),
+                    "params": params,
+                }
+
+            return await common.bulk(
+                config,
+                transport,
+                item_ids,
+                f"bulk_delete_{itil_type.lower()}",
+                call,
+                preview,
+            )
+        except Exception as e:
+            await fail(ctx, f"Error bulk-deleting {itil_type.lower()}s", e)
 
     @mcp.tool(
         tags={"glpi", "itil", "tickets", "write"},
