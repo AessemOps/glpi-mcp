@@ -18,6 +18,8 @@ from pydantic import Field
 from glpi_mcp.glpi_client import AmbiguousWriteError
 from glpi_mcp.glpi_client import GlpiAPIError
 from glpi_mcp.glpi_client import GlpiClient
+from glpi_mcp.glpi_client import GlpiVersionError
+from glpi_mcp.glpi_client import MissingTokenError
 from glpi_mcp.glpi_client import Page
 from glpi_mcp.models import GlpiConfig
 from glpi_mcp.rsql import build_filter
@@ -197,12 +199,20 @@ async def bulk(
 ) -> dict:
     """Run ``call`` for each of ``item_ids`` against one GLPI session.
 
+    Duplicate IDs are dropped (first occurrence kept, order preserved), so one
+    item is never acted on twice; ``summary.duplicates_removed`` reports how
+    many were dropped, when any.
+
     Honors DRY_RUN_MODE: ``preview(item_id)`` describes the request that would
     be sent for one item, with no connection made. Otherwise every item is
     tried independently, one after the other: a failure is recorded and does
-    not stop the rest. The exception is a GLPI-wide error (timeout, rate limit,
-    server error, rejected token): it would hit every remaining item too, so
-    the batch stops and the remaining items are marked ``skipped``.
+    not stop the rest. The exceptions are a GLPI-wide error (timeout, rate
+    limit, server error, rejected token, bad configuration) and an ambiguous
+    write: they would hit every remaining item too, so the batch stops and the
+    remaining items are marked ``skipped``. An ambiguous write (the request was
+    sent but its outcome is unknown, e.g. a timeout) is recorded as ``unknown``
+    rather than ``error``: GLPI may have applied it, so it must be checked
+    before it is retried.
 
     Args:
         config: Server configuration.
@@ -210,53 +220,68 @@ async def bulk(
         item_ids: IDs to act on, already bounded by the tool's own constraints.
         action: Short label for the envelope, e.g. ``"bulk_update_ticket"``.
         call: Awaited once per item with the shared client and the item ID; its
-            return value (when a dict) is merged into that item's ``ok`` entry.
+            return value (when a dict) is merged into that item's ``ok`` entry
+            (``item_id`` and ``status`` always keep their own values).
         preview: Builds the simulated request for one item (dry-run only).
 
     Returns:
         dict: ``action``, ``results`` (one entry per item with ``item_id`` and
-            ``status``: ok, error or skipped) and ``summary``
-            (requested/succeeded/failed/skipped), plus ``aborted`` and
+            ``status``: ok, error, unknown or skipped) and ``summary``
+            (requested/succeeded/failed/unknown/skipped), plus ``aborted`` and
             ``message`` when the batch stopped early, or ``dry_run`` and
-            ``message`` in dry-run mode.
+            ``message`` in dry-run mode. ``requested`` counts the
+            deduplicated IDs.
     """
+    unique_ids = list(dict.fromkeys(item_ids))
+    duplicates = len(item_ids) - len(unique_ids)
     if config.dry_run_mode:
-        previews = [{"item_id": i, **preview(i)} for i in item_ids]
-        return _bulk_envelope(action, previews, dry_run=True)
+        previews = [{"item_id": i, **preview(i)} for i in unique_ids]
+        return _bulk_envelope(action, previews, duplicates, dry_run=True)
 
     results: list[dict[str, Any]] = []
     async with GlpiClient(config, transport=transport) as glpi:
-        for index, item_id in enumerate(item_ids):
+        for index, item_id in enumerate(unique_ids):
             try:
                 value = await call(glpi, item_id)
             except Exception as e:
+                status = "unknown" if isinstance(e, AmbiguousWriteError) else "error"
                 results.append(
-                    {"item_id": item_id, "status": "error", "error": describe(e)}
+                    {"item_id": item_id, "status": status, "error": describe(e)}
                 )
                 if _is_fatal(e):
                     results.extend(
                         {"item_id": i, "status": "skipped"}
-                        for i in item_ids[index + 1 :]
+                        for i in unique_ids[index + 1 :]
                     )
                     break
                 continue
             entry: dict[str, Any] = {"item_id": item_id, "status": "ok"}
             if isinstance(value, dict):
-                entry.update(value)
+                entry.update(
+                    {k: v for k, v in value.items() if k not in ("item_id", "status")}
+                )
             results.append(entry)
-    return _bulk_envelope(action, results, dry_run=False)
+    return _bulk_envelope(action, results, duplicates, dry_run=False)
 
 
 def _is_fatal(e: Exception) -> bool:
     """Whether ``e`` would hit every remaining item of a batch, not just one.
 
-    Timeouts and transport errors (GLPI unreachable or too slow), 429, 5xx, and
-    a refused token (401 - which the client only reports after renewing the
-    token once - or the 400 "Invalid OAuth token") or any failure of the token
-    endpoint are systemic. Other 4xx answers (400, 403, 404, 409...) belong to
-    one item and are not.
+    Timeouts and transport errors (GLPI unreachable or too slow), an ambiguous
+    write, 429, 5xx, and a refused token (401 - which the client only reports
+    after renewing the token once - or the 400 "Invalid OAuth token") or any
+    failure of the token endpoint are systemic, as is a configuration problem
+    (no token, no usable API version). Other 4xx answers (400, 403, 404,
+    409...) belong to one item and are not.
     """
-    if isinstance(e, TimeoutError | AmbiguousWriteError | httpx2.TransportError):
+    if isinstance(
+        e,
+        TimeoutError
+        | AmbiguousWriteError
+        | MissingTokenError
+        | GlpiVersionError
+        | httpx2.TransportError,
+    ):
         return True
     if isinstance(e, GlpiAPIError):
         return (
@@ -266,12 +291,14 @@ def _is_fatal(e: Exception) -> bool:
 
 
 def _bulk_envelope(
-    action: str, results: list[dict[str, Any]], *, dry_run: bool
+    action: str, results: list[dict[str, Any]], duplicates: int, *, dry_run: bool
 ) -> dict:
     """Wrap per-item results with a summary; dry-run entries have no status."""
     envelope: dict[str, Any] = {"action": action, "results": results}
     if dry_run:
         envelope["summary"] = {"requested": len(results)}
+        if duplicates:
+            envelope["summary"]["duplicates_removed"] = duplicates
         envelope["dry_run"] = True
         envelope["message"] = (
             "DRY_RUN_MODE is enabled - nothing was changed in GLPI. These are "
@@ -283,14 +310,28 @@ def _bulk_envelope(
         "requested": len(results),
         "succeeded": counts["ok"],
         "failed": counts["error"],
+        "unknown": counts["unknown"],
         "skipped": counts["skipped"],
     }
+    if duplicates:
+        envelope["summary"]["duplicates_removed"] = duplicates
     if counts["skipped"]:
         envelope["aborted"] = True
         envelope["message"] = (
             "The batch stopped after a GLPI-wide error (timeout, rate limit, "
-            "server error or rejected token). Items marked 'skipped' were not "
-            "attempted."
+            "server error, rejected token or bad configuration). Items marked "
+            "'skipped' were not attempted."
+        )
+        if counts["unknown"]:
+            envelope["message"] += (
+                " Items marked 'unknown' were sent but their outcome is not "
+                "known: they MAY have been applied, so check them in GLPI "
+                "before retrying."
+            )
+    elif counts["unknown"]:
+        envelope["message"] = (
+            "Items marked 'unknown' were sent but their outcome is not known: "
+            "they MAY have been applied, so check them in GLPI before retrying."
         )
     return envelope
 

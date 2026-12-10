@@ -310,7 +310,7 @@ All take `itil_type`: `Ticket` (default), `Change` or `Problem`.
 - `glpi_get_itil_timeline`: Followups, tasks, solutions, approvals and documents
 - `glpi_create_itil` / `glpi_update_itil` / `glpi_delete_itil`: Create, update, delete
 - `glpi_add_itil_followup`: Add a followup (public or private)
-- `glpi_bulk_update_itil` / `glpi_bulk_add_itil_followup` / `glpi_bulk_delete_itil`: Apply the same change, followup or delete to up to 50 items at once; each item is processed independently and the result reports a per-item status plus a summary
+- `glpi_bulk_update_itil` / `glpi_bulk_add_itil_followup` / `glpi_bulk_delete_itil`: Apply the same change, followup or delete to up to 50 items at once; duplicate IDs are processed once and each item is processed independently; the result reports a per-item status (`ok`, `error`, `skipped`, or `unknown` when a write timed out and may have been applied - check it in GLPI before retrying) plus a summary
 - `glpi_add_itil_task`: Add a task with state, time spent, technician and planning
 - `glpi_add_itil_solution`: Add a solution
 - `glpi_request_itil_validation`: Ask a user or group to approve a ticket or change
@@ -532,10 +532,14 @@ Tags: `session`, `generic`, `graphql`, `itil`, `tickets`, `assets`,
 - Generic tools reject endpoint paths that leave the API or name the OAuth endpoints.
 - A bulk call (`glpi_bulk_*_itil`) can send up to 50 GLPI requests, one after the
   other, in a single MCP call. Rate limiting counts MCP tool calls, not these
-  internal requests. One item failing does not stop the others: the result lists a
-  status per item and a summary, but a GLPI-wide error (timeout, rate limit, server
-  error, rejected token) stops the batch and marks the remaining items `skipped`. `DRY_RUN_MODE` previews every request before
-  anything is sent, and `READ_ONLY_MODE` hides these tools like any other write tool.
+  internal requests. Duplicate IDs are processed once. One item failing does not
+  stop the others: the result lists a status per item and a summary
+  (`requested`/`succeeded`/`failed`/`unknown`/`skipped`). A GLPI-wide error
+  (timeout, rate limit, server error, rejected token, bad configuration) stops the
+  batch and marks the remaining items `skipped`. A write that timed out after it
+  was sent is `unknown`, not `failed`: it may have been applied, so check it in
+  GLPI before retrying. `DRY_RUN_MODE` previews every request before anything is
+  sent, and `READ_ONLY_MODE` hides these tools like any other write tool.
 
 ### Response Size Limit
 

@@ -192,6 +192,20 @@ async def test_bulk_dry_run_previews_every_item_and_sends_nothing(
     assert glpi.requests == []
 
 
+async def test_bulk_dry_run_deduplicates_item_ids(config, client_for, glpi):
+    dry = config.model_copy(update={"dry_run_mode": True})
+    async with client_for(dry) as client:
+        result = await client.call_tool(
+            "glpi_bulk_add_itil_followup",
+            {"item_ids": [5, 5, 6], "content": "c", "request_type_id": 3},
+        )
+    data = result.data
+    assert [r["item_id"] for r in data["results"]] == [5, 6]
+    assert all(r["payload"]["request_type"] == 3 for r in data["results"])
+    assert data["summary"] == {"requested": 2, "duplicates_removed": 1}
+    assert glpi.requests == []
+
+
 def test_every_write_tool_is_covered():
     from tests.test_tools import WRITE_TOOLS
 

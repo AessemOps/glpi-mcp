@@ -1,6 +1,7 @@
 import base64
 import json
 
+import httpx2
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -345,6 +346,7 @@ async def test_bulk_update_itil_partial_failure(config, client_for, glpi):
         "requested": 3,
         "succeeded": 2,
         "failed": 1,
+        "unknown": 0,
         "skipped": 0,
     }
     assert "aborted" not in data
@@ -397,6 +399,7 @@ async def test_bulk_accepts_the_maximum_number_of_items(config, client_for, glpi
         "requested": 50,
         "succeeded": 50,
         "failed": 0,
+        "unknown": 0,
         "skipped": 0,
     }
 
@@ -420,6 +423,7 @@ async def test_bulk_followup_posts_to_each_item(config, client_for, glpi):
         "requested": 2,
         "succeeded": 2,
         "failed": 0,
+        "unknown": 0,
         "skipped": 0,
     }
     assert [r["id"] for r in data["results"]] == [10, 11]
@@ -471,6 +475,7 @@ async def test_bulk_errors_are_reported_per_item(config, client_for, tool, args)
         "requested": 2,
         "succeeded": 0,
         "failed": 2,
+        "unknown": 0,
         "skipped": 0,
     }
     assert "aborted" not in data
@@ -501,11 +506,130 @@ async def test_bulk_stops_and_skips_the_rest_on_a_glpi_wide_error(
         "requested": 3,
         "succeeded": 1,
         "failed": 1,
+        "unknown": 0,
         "skipped": 1,
     }
     assert data["aborted"] is True
     assert "skipped" in data["message"]
     assert not any(r.path.endswith("/Ticket/3") for r in glpi.requests)
+
+
+async def test_bulk_ambiguous_write_is_unknown_and_stops_the_batch(
+    config, client_for, glpi
+):
+    glpi.post("Assistance/Ticket/1/Timeline/Followup", payload={"id": 10})
+    glpi.post("Assistance/Ticket/3/Timeline/Followup", payload={"id": 12})
+
+    def handler(request: httpx2.Request):
+        if request.url.path.endswith("/Ticket/2/Timeline/Followup"):
+            glpi.handle(request)  # recorded: the request did leave
+            raise httpx2.ReadTimeout("timed out", request=request)
+        return glpi.handle(request)
+
+    glpi.transport = httpx2.MockTransport(handler)
+    async with client_for(config) as client:
+        result = await client.call_tool(
+            "glpi_bulk_add_itil_followup", {"item_ids": [1, 2, 3], "content": "c"}
+        )
+    data = result.data
+    assert [(r["item_id"], r["status"]) for r in data["results"]] == [
+        (1, "ok"),
+        (2, "unknown"),
+        (3, "skipped"),
+    ]
+    assert "MAY have been applied" in data["results"][1]["error"]
+    assert data["summary"] == {
+        "requested": 3,
+        "succeeded": 1,
+        "failed": 0,
+        "unknown": 1,
+        "skipped": 1,
+    }
+    assert data["aborted"] is True
+    assert "'unknown'" in data["message"]
+    assert "check them in GLPI before retrying" in data["message"]
+    assert not any("/Ticket/3/" in r.path for r in glpi.requests)
+
+
+async def test_bulk_deduplicates_item_ids(config, client_for, glpi):
+    glpi.post("Assistance/Ticket/5/Timeline/Followup", payload={"id": 10})
+    glpi.post("Assistance/Ticket/6/Timeline/Followup", payload={"id": 11})
+    async with client_for(config) as client:
+        result = await client.call_tool(
+            "glpi_bulk_add_itil_followup", {"item_ids": [5, 5, 6], "content": "c"}
+        )
+    data = result.data
+    assert len(glpi.sent("POST", "Assistance/Ticket/5/Timeline/Followup")) == 1
+    assert [(r["item_id"], r["status"]) for r in data["results"]] == [
+        (5, "ok"),
+        (6, "ok"),
+    ]
+    assert data["summary"] == {
+        "requested": 2,
+        "succeeded": 2,
+        "failed": 0,
+        "unknown": 0,
+        "skipped": 0,
+        "duplicates_removed": 1,
+    }
+
+
+async def test_bulk_aborts_on_a_configuration_error(config, client_for, glpi):
+    # No usable API version: every item would fail the same way.
+    glpi.routes[("GET", "/api.php/")] = [(404, None, {})]
+    async with client_for(config) as client:
+        result = await client.call_tool(
+            "glpi_bulk_delete_itil", {"item_ids": [1, 2, 3]}
+        )
+    data = result.data
+    assert [(r["item_id"], r["status"]) for r in data["results"]] == [
+        (1, "error"),
+        (2, "skipped"),
+        (3, "skipped"),
+    ]
+    assert "GlpiVersionError" in data["results"][0]["error"]
+    assert data["summary"] == {
+        "requested": 3,
+        "succeeded": 0,
+        "failed": 1,
+        "unknown": 0,
+        "skipped": 2,
+    }
+    assert data["aborted"] is True
+    assert glpi.sent("DELETE") == []
+
+
+async def test_bulk_response_cannot_overwrite_item_id_or_status(
+    config, client_for, glpi
+):
+    glpi.post(
+        "Assistance/Ticket/5/Timeline/Followup",
+        payload={"id": 10, "status": "weird", "item_id": 999},
+    )
+    async with client_for(config) as client:
+        result = await client.call_tool(
+            "glpi_bulk_add_itil_followup", {"item_ids": [5], "content": "c"}
+        )
+    entry = result.data["results"][0]
+    assert entry["item_id"] == 5
+    assert entry["status"] == "ok"
+    assert entry["id"] == 10
+    assert list(entry)[:2] == ["item_id", "status"]
+    assert result.data["summary"]["succeeded"] == 1
+
+
+async def test_bulk_followup_passes_request_type_id(config, client_for, glpi):
+    glpi.post("Assistance/Ticket/5/Timeline/Followup", payload={"id": 10})
+    async with client_for(config) as client:
+        await client.call_tool(
+            "glpi_bulk_add_itil_followup",
+            {"item_ids": [5], "content": "c", "request_type_id": 3},
+        )
+    assert glpi.sent("POST", "Assistance/Ticket/5/Timeline/Followup")[0].body == {
+        "content": "c",
+        "is_private": False,
+        "request_type": 3,
+    }
 
 
 async def test_api_error_is_a_tool_error_with_hint(config, client_for, glpi):

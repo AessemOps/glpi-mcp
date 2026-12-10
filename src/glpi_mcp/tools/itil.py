@@ -72,7 +72,8 @@ ItemIdsArg = Annotated[
         max_length=MAX_BULK_ITEMS,
         description=f"Ticket, change or problem IDs (1-{MAX_BULK_ITEMS}), e.g. "
         "gathered with glpi_search_itil. All must be of the same 'itil_type'. "
-        "Each ID is processed independently - one failure does not stop the rest.",
+        "Duplicate IDs are processed once. Each ID is processed independently - "
+        "one failure does not stop the rest.",
     ),
 ]
 BulkPayloadArg = Annotated[
@@ -437,9 +438,12 @@ def register_itil_tools(
         Applies 'changes' (as glpi_update_itil) to every ID in 'item_ids' (up to
         50, all of one 'itil_type'), one after the other and independently: an
         item failing does not stop the rest. Check the 'summary' and the
-        per-item 'status' in the result. A GLPI-wide error (timeout, rate
-        limit, server error, rejected token) stops the batch: the remaining
-        items are marked 'skipped' and were not attempted.
+        per-item 'status' in the result. Duplicate IDs are processed once. A
+        GLPI-wide error (timeout, rate limit, server error, rejected token, bad
+        configuration) stops the batch: the remaining items are marked
+        'skipped' and were not attempted. An item marked 'unknown' was sent but
+        its outcome is not known (e.g. a timeout): it MAY have been applied, so
+        check it in GLPI before retrying.
         """
         try:
             if not changes:
@@ -476,18 +480,24 @@ def register_itil_tools(
         content: ContentArg,
         itil_type: ItilTypeArg = "Ticket",
         is_private: IsPrivateArg = False,
+        request_type_id: OptionalIdArg = None,
     ) -> dict:
         """Post the same followup to several tickets, changes or problems.
 
         Useful to close out duplicates with a pointer to the master item, or to
         broadcast one update to every affected item. Up to 50 IDs, all of one
-        'itil_type'; each is processed independently - check the 'summary' and
-        the per-item 'status'. A GLPI-wide error (timeout, rate limit, server
-        error, rejected token) stops the batch: the remaining items are marked
-        'skipped' and were not attempted.
+        'itil_type'; duplicates are posted to once and each ID is processed
+        independently - check the 'summary' and the per-item 'status'. A
+        GLPI-wide error (timeout, rate limit, server error, rejected token, bad
+        configuration) stops the batch: the remaining items are marked
+        'skipped' and were not attempted. An item marked 'unknown' was sent
+        but its outcome is not known (e.g. a timeout): the followup MAY have
+        been posted, so check the item in GLPI before retrying to avoid a
+        duplicate.
         """
         try:
-            payload = {"content": content, "is_private": is_private}
+            payload: dict[str, Any] = {"content": content, "is_private": is_private}
+            _set(payload, "request_type", request_type_id)
 
             async def call(glpi: GlpiClient, item_id: int) -> Any:
                 endpoint = base(itil_type, item_id, "Timeline", "Followup")
@@ -524,10 +534,14 @@ def register_itil_tools(
         """Delete several tickets, changes or problems: to the trash, or purged.
 
         Each of up to 50 IDs (all of one 'itil_type') is deleted as by
-        glpi_delete_itil (force=true purges instead of trashing), independently;
-        check the 'summary' and the per-item 'status'. A GLPI-wide error
-        (timeout, rate limit, server error, rejected token) stops the batch: the
-        remaining items are marked 'skipped' and were not attempted.
+        glpi_delete_itil (force=true purges instead of trashing), independently
+        (duplicate IDs are processed once); check the 'summary' and the
+        per-item 'status'. A GLPI-wide error (timeout, rate limit, server
+        error, rejected token, bad configuration) stops the batch: the
+        remaining items are marked 'skipped' and were not attempted. An item
+        marked 'unknown' was sent but its outcome is not known (e.g. a
+        timeout): it MAY have been deleted, so check it in GLPI before
+        retrying.
         """
         try:
             params = {"force": "true"} if force else None
