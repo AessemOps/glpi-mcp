@@ -265,6 +265,31 @@ async def test_itil_stats_counts_the_given_categories(config, client_for, glpi):
     ]
 
 
+async def test_itil_stats_reports_a_missing_total_as_null(config, client_for, glpi):
+    glpi.get("Assistance/Ticket", payload=[], headers={"Content-Range": "0-0/3"})
+    glpi.get("Assistance/Ticket", payload=[{"id": 1}])  # no Content-Range
+    async with client_for(config) as client:
+        result = await client.call_tool(
+            "glpi_itil_stats", {"group_by": "category", "group_by_ids": [4, 7]}
+        )
+    assert result.data["counts"] == [
+        {"value": 4, "label": 4, "count": 3},
+        {"value": 7, "label": 7, "count": None},
+    ]
+    assert result.data["total"] == 3
+
+
+async def test_itil_stats_group_by_ids_only_for_category_and_entity(
+    config, client_for, glpi
+):
+    async with client_for(config) as client:
+        with pytest.raises(ToolError, match="group_by_ids only applies"):
+            await client.call_tool(
+                "glpi_itil_stats", {"group_by": "status", "group_by_ids": [1]}
+            )
+    assert glpi.api_requests() == []
+
+
 async def test_itil_stats_accepts_the_root_entity(config, client_for, glpi):
     glpi.get("Assistance/Ticket", payload=[], headers={"Content-Range": "0-0/4"})
     async with client_for(config) as client:

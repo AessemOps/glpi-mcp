@@ -345,7 +345,9 @@ def register_itil_tools(
                 max_length=MAX_STATS_IDS,
                 description="Required when group_by is 'category' or 'entity': "
                 "the IDs to break the count down by (0 is the root entity; "
-                "e.g. gathered with glpi_search_entities).",
+                "entities count their own items only, not child entities; "
+                "e.g. gathered with glpi_search_entities). Not allowed "
+                "otherwise.",
             ),
         ] = None,
         itil_type: ItilTypeArg = "Ticket",
@@ -399,10 +401,14 @@ def register_itil_tools(
         extra argument (every possible value is counted). group_by='category'
         or 'entity' needs group_by_ids: the specific IDs to break the count
         down by, as there is no fixed set of categories or entities to
-        enumerate. 'total' is the sum of the counts shown, so for 'category'
-        and 'entity' it only covers the given IDs: items without a category,
-        or in another one, are not in it. Grouping by assigned technician is
-        not supported: GLPI cannot filter on the computed 'team' property.
+        enumerate. 'entity' counts items directly in each given entity only,
+        not in its child entities. 'total' is the sum of the counts shown, so
+        for 'category' and 'entity' it only covers the given IDs: items without
+        a category, or in another one, are not in it. A 'count' is null when
+        GLPI sent no Content-Range for that bucket; such buckets are left out
+        of 'total', which is then a lower bound. Grouping by assigned
+        technician is not supported: GLPI cannot filter on the computed 'team'
+        property.
 
         The other arguments scope the population first, exactly like
         glpi_search_itil (e.g. only tickets opened this month, excluding
@@ -423,6 +429,11 @@ def register_itil_tools(
                 filters=filters,
                 filter=filter,
             )
+
+            if group_by_ids and group_by not in ID_LIST_GROUP_BY:
+                raise ValueError(
+                    "group_by_ids only applies to group_by='category' or 'entity'."
+                )
 
             labels: dict[int, Any]
             if group_by == "status":
@@ -449,15 +460,15 @@ def register_itil_tools(
                     page = await glpi.collection(
                         base(itil_type), filter=rsql, sort=None, start=0, limit=1
                     )
-                    counts.append(
-                        {"value": value, "label": label, "count": page.total or 0}
-                    )
+                    # None, not 0, when GLPI sent no Content-Range: "unknown"
+                    # must not read as "no items".
+                    counts.append({"value": value, "label": label, "count": page.total})
 
             return {
                 "itil_type": itil_type,
                 "group_by": group_by,
                 "counts": counts,
-                "total": sum(c["count"] for c in counts),
+                "total": sum(c["count"] for c in counts if c["count"] is not None),
             }
         except Exception as e:
             await fail(ctx, f"Error computing {itil_type.lower()} stats", e)
